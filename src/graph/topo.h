@@ -11,6 +11,8 @@
 #include "core.h"
 #include "xml.h"
 #include "net.h"
+#include <string.h>
+#include <stdlib.h>
 
 #define LOC_BW 5000.0
 #define SM60_NVLINK_BW 18.0
@@ -218,7 +220,8 @@ static ncclResult_t ncclTopoIdToIndex(struct ncclTopoSystem* system, int type, i
 
 static ncclResult_t ncclTopoRankToIndex(struct ncclTopoSystem* system, int rank, int* index, bool showWarn) {
   *index = -1;
-  for (int i=0; i<system->nodes[GPU].count; i++) {
+  // Find the GPU node whose XML-provided rank matches the requested rank.
+  for (int i = 0; i < system->nodes[GPU].count; i++) {
     if (system->nodes[GPU].nodes[i].gpu.rank == rank) {
       *index = i;
       return ncclSuccess;

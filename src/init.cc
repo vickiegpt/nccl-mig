@@ -733,10 +733,19 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     }
     if (comm->peerInfo[i].hostHash != comm->peerInfo[rank].hostHash) nNodes++;
     if (!comm->peerInfo[i].cuMemSupport) comm->cuMemSupport = 0;
-    if ((i != rank) && (comm->peerInfo[i].hostHash == comm->peerInfo[rank].hostHash) && (comm->peerInfo[i].busId == comm->peerInfo[rank].busId)) {
+    // HACK: Bypass duplicate GPU check for MIG instances
+    int bypass_mig_check = 0;
+    const char* env_bypass = getenv("NCCL_BYPASS_MIG_DUPLICATE_CHECK");
+    if (env_bypass && strcmp(env_bypass, "1") == 0) {
+      bypass_mig_check = 1;
+    }
+    
+    if (!bypass_mig_check && (i != rank) && (comm->peerInfo[i].hostHash == comm->peerInfo[rank].hostHash) && (comm->peerInfo[i].busId == comm->peerInfo[rank].busId)) {
       WARN("Duplicate GPU detected : rank %d and rank %d both on CUDA device %lx", rank, i, comm->peerInfo[rank].busId);
       ret = ncclInvalidUsage;
       goto fail;
+    } else if (bypass_mig_check && (i != rank) && (comm->peerInfo[i].hostHash == comm->peerInfo[rank].hostHash) && (comm->peerInfo[i].busId == comm->peerInfo[rank].busId)) {
+      INFO(NCCL_INIT, "MIG duplicate GPU check bypassed for rank %d and rank %d on device %lx", rank, i, comm->peerInfo[rank].busId);
     }
   }
   // AllGather1 - end

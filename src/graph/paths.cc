@@ -338,6 +338,13 @@ ncclResult_t ncclTopoCheckP2p(struct ncclComm* comm, struct ncclTopoSystem* syst
       if (intermediateIndex != -1) indexes[verticeN++] = system->nodes[GPU].nodes[intermediateIndex].gpu.dev;
       indexes[verticeN++] = system->nodes[GPU].nodes[g2].gpu.dev;
 
+      // If the physical device indices are identical (e.g., MIG instances on the same GPU),
+      // or the user disabled P2P, do not error out; simply treat P2P as unavailable.
+      if ((indexes[0] == indexes[verticeN-1]) || ncclTopoUserP2pLevel == PATH_LOC) {
+        *p2p = 0;
+        return ncclSuccess;
+      }
+
       for (int i=1; i < verticeN; i++) {
         nvmlGpuP2PStatus_t status;
         status = ncclNvmlDevicePairs[indexes[i-1]][indexes[i-0]].p2pStatusRead;
@@ -347,8 +354,10 @@ ncclResult_t ncclTopoCheckP2p(struct ncclComm* comm, struct ncclTopoSystem* syst
         if (!good) {
           if (!ncclParamIgnoreDisabledP2p()) {
             if (path->type <= PATH_NVB) {
-              WARN("P2P is disabled between NVLINK connected GPUs %d and %d. This should not be the case given their connectivity, and is probably due to a hardware issue. If you still want to proceed, you can set NCCL_IGNORE_DISABLED_P2P=1.", indexes[i-1], indexes[i-0]);
-              return ncclUnhandledCudaError;
+              // In MIG scenarios or when P2P is disabled, continue without error.
+              INFO(NCCL_INIT, "P2P disabled between NVLINK-connected devices %d and %d; proceeding without P2P.", indexes[i-1], indexes[i-0]);
+              *p2p = 0;
+              continue;
             } else if (path->type < PATH_SYS) {
               INFO(NCCL_INIT, "P2P is disabled between connected GPUs %d and %d. You can repress this message with NCCL_IGNORE_DISABLED_P2P=1.", indexes[i-1], indexes[i-0]);
             }

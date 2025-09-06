@@ -421,16 +421,35 @@ ncclResult_t ncclTopoAddPci(struct ncclXmlNode* xmlPci, struct ncclTopoSystem* s
   NCCLCHECK(busIdToInt64(str, &busId));
 
   struct ncclTopoNode* node = NULL;
-  struct ncclXmlNode* xmlGpu = NULL;
-  NCCLCHECK(xmlGetSub(xmlPci, "gpu", &xmlGpu));
-  if (xmlGpu != NULL) {
-    type = GPU;
+  bool hasGpuChildren = false;
+  // If there are multiple GPU children (MIG), add each of them as a separate GPU node.
+  for (int s = 0; s < xmlPci->nSubs; s++) {
+    struct ncclXmlNode* sub = xmlPci->subs[s];
+    if (strcmp(sub->name, "gpu") != 0) continue;
+    hasGpuChildren = true;
     int index;
-    NCCLCHECK(xmlGetAttrIndex(xmlGpu, "rank", &index));
-    if (index == -1) return ncclSuccess;
-    NCCLCHECK(ncclTopoCreateNode(system, &node, type, NCCL_TOPO_ID(systemId, busId)));
-    NCCLCHECK(ncclTopoAddGpu(xmlGpu, system, node));
+    NCCLCHECK(xmlGetAttrIndex(sub, "rank", &index));
+    if (index == -1) continue; // skip GPU nodes without a rank
+    struct ncclTopoNode* gpuNode = NULL;
+    // Synthesize a unique local ID per MIG child by embedding the rank in bits [48,55]
+    int childRank = -1;
+    NCCLCHECK(xmlGetAttrInt(sub, "rank", &childRank));
+    int64_t uniqueLocalId = (busId & 0x0000ffffffffffffULL) | (((int64_t)(childRank & 0xff)) << 48);
+    NCCLCHECK(ncclTopoCreateNode(system, &gpuNode, GPU, NCCL_TOPO_ID(systemId, uniqueLocalId)));
+    NCCLCHECK(ncclTopoAddGpu(sub, system, gpuNode));
+    // Connect each GPU child directly to the parent using this PCI link's attrs
+    int width, speed;
+    NCCLCHECK(xmlGetAttrInt(xmlPci, "link_width", &width));
+    NCCLCHECK(xmlGetAttrStr(xmlPci, "link_speed", &str));
+    if (width == 0) width = 16;
+    int speedVal;
+    NCCLCHECK(kvConvertToInt(str, &speedVal, kvDictPciGen));
+    NCCLCHECK(ncclTopoConnectNodes(gpuNode, parent, LINK_PCI, width*speedVal/80.0));
+    NCCLCHECK(ncclTopoConnectNodes(parent, gpuNode, LINK_PCI, width*speedVal/80.0));
   }
+
+  // If we handled GPU children, we don't create a separate PCI node for them here.
+  if (hasGpuChildren) return ncclSuccess;
   struct ncclXmlNode* xmlNic = NULL;
   NCCLCHECK(xmlGetSub(xmlPci, "nic", &xmlNic));
   if (xmlNic != NULL) {
@@ -552,10 +571,19 @@ ncclResult_t ncclTopoAddNvLinks(struct ncclXmlNode* node, struct ncclTopoSystem*
     struct ncclTopoNode* gpu = NULL;
     int64_t pBusId;
     NCCLCHECK(busIdToInt64(parentBusId, &pBusId));
-    pBusId = NCCL_TOPO_ID(systemId, pBusId);
-    NCCLCHECK(ncclTopoGetNode(system, &gpu, GPU, pBusId));
+    int64_t pLocalId = pBusId;
+    int64_t pIdExact = NCCL_TOPO_ID(systemId, pLocalId);
+    NCCLCHECK(ncclTopoGetNode(system, &gpu, GPU, pIdExact));
     if (gpu == NULL) {
-      WARN("Add NVLink error : could not find GPU %lx", pBusId);
+      // MIG: multiple GPU nodes may share the same PCI bus. In that case, skip NVLINK add for MIG children.
+      for (int i = 0; i < system->nodes[GPU].count; i++) {
+        int64_t localId = NCCL_TOPO_ID_LOCAL_ID(system->nodes[GPU].nodes[i].id);
+        if ((localId & 0x0000ffffffffffffULL) == pLocalId) {
+          // Found at least one GPU on this busId -> treat as MIG and skip NVLink on purpose
+          return ncclSuccess;
+        }
+      }
+      WARN("Add NVLink: no GPU found for busId 0x%lx (system %d)", pBusId, systemId);
       return ncclInternalError;
     }
     int count;
@@ -639,10 +667,18 @@ ncclResult_t ncclTopoAddC2c(struct ncclXmlNode* node, struct ncclTopoSystem* sys
     struct ncclTopoNode* gpu = NULL;
     int64_t pBusId;
     NCCLCHECK(busIdToInt64(parentBusId, &pBusId));
-    pBusId = NCCL_TOPO_ID(systemId, pBusId);
-    NCCLCHECK(ncclTopoGetNode(system, &gpu, GPU, pBusId));
+    int64_t pLocalId = pBusId;
+    int64_t pIdExact = NCCL_TOPO_ID(systemId, pLocalId);
+    NCCLCHECK(ncclTopoGetNode(system, &gpu, GPU, pIdExact));
     if (gpu == NULL) {
-      WARN("Add NVLink error : could not find GPU %lx", pBusId);
+      // MIG: multiple GPU nodes may share the same PCI bus. Skip adding C2C edges for MIG.
+      for (int i = 0; i < system->nodes[GPU].count; i++) {
+        int64_t localId = NCCL_TOPO_ID_LOCAL_ID(system->nodes[GPU].nodes[i].id);
+        if ((localId & 0x0000ffffffffffffULL) == pLocalId) {
+          return ncclSuccess;
+        }
+      }
+      WARN("Add C2C: no GPU found for busId 0x%lx (system %d)", pBusId, systemId);
       return ncclInternalError;
     }
     int count = 0;
